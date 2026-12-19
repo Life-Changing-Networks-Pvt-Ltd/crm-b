@@ -2,11 +2,15 @@ import User from '../models/User.js';
 import jwt from 'jsonwebtoken';
 import { successResponse, errorResponse } from '../utils/response.js';
 import { resolveEffectiveAccess } from '../services/accessControlService.js';
+import { isAdminUser } from '../utils/hierarchy.js';
+import { sendLoginOtp, consumeLoginOtp } from '../services/loginOtpService.js';
+import { sendLoginNotification } from '../services/loginNotificationService.js';
+import { createHash, timingSafeEqual } from 'node:crypto';
 
 // Generate JWT
-const generateToken = (res, userId) => {
+const generateToken = (res, userId, rememberMe) => {
   const token = jwt.sign({ userId }, process.env.JWT_SECRET, {
-    expiresIn: process.env.JWT_EXPIRE || '7d',
+    expiresIn: rememberMe ? (process.env.JWT_EXPIRE || '7d') : '12h',
   });
 
   const isProduction = process.env.NODE_ENV === 'production' || process.env.NODE_ENV !== 'development';
@@ -17,10 +21,26 @@ const generateToken = (res, userId) => {
     httpOnly: true,
     secure,
     sameSite,
-    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    ...(rememberMe ? { maxAge: (jwt.decode(token).exp - jwt.decode(token).iat) * 1000 } : {}),
   });
 
   return token;
+};
+
+const activeUser = (user) => user && user.isActive !== false && user.status !== 'inactive';
+const normalizeEmail = (email) => email.trim().toLowerCase();
+const passwordAdmin = (user) => isAdminUser(user) && user.email === String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+
+export const startLogin = async (req, res, next) => {
+  try {
+    const user = await User.findOne({ email: normalizeEmail(req.body.email) });
+    if (!activeUser(user)) return errorResponse(res, 401, 'Account is unavailable');
+    if (passwordAdmin(user)) return successResponse(res, 200, 'Enter your password', { method: 'password' });
+    await sendLoginOtp(user);
+    return successResponse(res, 200, 'OTP sent to your email', { method: 'otp', expiresIn: 600 });
+  } catch (error) {
+    next(error);
+  }
 };
 
 /**
@@ -30,15 +50,23 @@ const generateToken = (res, userId) => {
  */
 export const login = async (req, res, next) => {
   try {
-    const { email, password } = req.body;
+    const { email, password, otp, rememberMe = false } = req.body;
 
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email: normalizeEmail(email) });
+    if (!activeUser(user)) return errorResponse(res, 401, 'Invalid login credentials');
+    let verified = false;
+    if (passwordAdmin(user) && password && !otp && process.env.ADMIN_PASSWORD) {
+      const hash = (value) => createHash('sha256').update(value).digest();
+      verified = timingSafeEqual(hash(password), hash(process.env.ADMIN_PASSWORD));
+    } else if (!passwordAdmin(user) && otp && !password) {
+      verified = await consumeLoginOtp(user, otp);
+    }
 
-    if (user && (await user.matchPassword(password))) {
+    if (verified) {
       const access = await resolveEffectiveAccess(user);
 
-      const token = generateToken(res, user._id);
-      return successResponse(res, 200, 'Login successful', {
+      const token = generateToken(res, user._id, rememberMe);
+      const response = successResponse(res, 200, 'Login successful', {
         _id: user._id,
         name: user.name,
         email: user.email,
@@ -51,8 +79,12 @@ export const login = async (req, res, next) => {
         accessVersion: access.accessVersion,
         token,
       });
+      if (!isAdminUser(user)) {
+        void sendLoginNotification({ user, ipAddress: req.ip, loginAt: new Date() });
+      }
+      return response;
     } else {
-      return errorResponse(res, 401, 'Invalid email or password');
+      return errorResponse(res, 401, 'Invalid or expired login credentials');
     }
   } catch (error) {
     next(error);
